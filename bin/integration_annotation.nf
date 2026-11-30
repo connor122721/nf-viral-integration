@@ -10,7 +10,8 @@ process INTEGRATION_ANNOTATE {
     container params.container_R
 
     input:
-        tuple val(sample_id), path(viral_fasta), path(unmasked_fa), path(host_flanks), path(input_sam)
+        tuple val(sample_id), path(viral_fasta), path(unmasked_fa), path(host_flanks), path(input_sam),
+              path(mapping_comparison), path(masked_fa)
         path clone_calling_script
         path annotate_script
         path blast_script
@@ -78,12 +79,18 @@ process INTEGRATION_ANNOTATE {
 
         # Move over intermediates/log files and PNGs to respective folders.
         #
-        # params.outdir is already absolute (the default is "\${projectDir}/output"
-        # and --outdir is given as a full path), so it must NOT be prefixed with
-        # projectDir again -- that built a nonexistent doubled path.
+        # Anything this process needs should arrive as a staged input, not be
+        # read back out of params.outdir: this process runs in a container that
+        # only has the work directory bound, so an --outdir outside the work
+        # tree is invisible here even though the files exist on the host. That
+        # is why the mapping comparison and final FASTAs are now inputs.
         #
-        # These are housekeeping copies for the report, not analysis results, so
-        # a missing one must not throw away a finished sample. Each is guarded:
+        # params.outdir is also already absolute (the default is
+        # "\${projectDir}/output", and --outdir is passed as a full path), so it
+        # must never be prefixed with projectDir again.
+        #
+        # What is left below is report housekeeping, not analysis output, so a
+        # missing file must not throw away a finished sample. Each is guarded:
         # an unmatched glob is passed through literally and skipped by [ -e ].
         ref_sel="${params.outdir}/01_reference_selection/${sample_id_i}"
         mkdir -p logs_intermediates/ blast_output/ fastas/
@@ -99,14 +106,18 @@ process INTEGRATION_ANNOTATE {
             done
         }
 
-        stage_if_present cp . \${ref_sel}/*_mapping_comparison.txt
+        # The mapping comparison and the final FASTAs arrive as staged inputs,
+        # so they are already in this directory -- do not reach into outdir for
+        # them. Only the pbmarkdup/dups logs still come from there, and they are
+        # skipped when outdir is not visible inside the container.
+        stage_if_present cp fastas ${masked_fa} ${unmasked_fa} ${host_flanks}
+
         stage_if_present cp logs_intermediates \${ref_sel}/*.pbmarkdup.log
         stage_if_present cp logs_intermediates \${ref_sel}/*\${ref_name}*.dups.readnames.txt
         stage_if_present mv logs_intermediates CCS_ReadIDs*
         stage_if_present mv logs_intermediates *png
         stage_if_present mv logs_intermediates *combined.csv
         stage_if_present mv logs_intermediates *viral.txt
-        stage_if_present cp fastas \${ref_sel}/*.final.*.fa
 
         # Conditionally copy output files
         if ls *_matches.fa 1> /dev/null 2>&1; then

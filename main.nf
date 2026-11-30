@@ -427,7 +427,7 @@ process SELECT_BEST_REFERENCE {
         tuple val(sample_id), path("*best_reference.txt"), emit: best_ref_name
         tuple val(sample_id), path("*best_reference.fa"), emit: best_ref_fa
         tuple val(sample_id), path("*best_reference.sam"), emit: best_sam
-        path "*mapping_comparison.txt", emit: comparison
+        tuple val(sample_id), path("*mapping_comparison.txt"), emit: comparison
         path "*detailed_metrics.txt", emit: metrics
         tuple val(sample_id), path("*final.masked.fa"), emit: mask_fa
         tuple val(sample_id), path("*final.unmasked.fa"), emit: unmask_fa
@@ -754,10 +754,17 @@ workflow {
         .collectFile(name: 'failed_best_reference_samples.txt', newLine: true, sort: true,
                     storeDir: "${params.outdir}")
 
+    // Everything INTEGRATION_ANNOTATE needs is joined in here and staged by
+    // Nextflow. It must not read these from params.outdir instead: that process
+    // runs inside a container that only has the work directory bound, so an
+    // --outdir outside the work tree is invisible to it even though the files
+    // are on disk.
     annotate_input = SELECT_BEST_REFERENCE.out.best_ref_fa
         .join(SELECT_BEST_REFERENCE.out.unmask_fa)
         .join(SELECT_BEST_REFERENCE.out.host_flanks_fa)
         .join(SELECT_BEST_REFERENCE.out.best_sam)
+        .join(SELECT_BEST_REFERENCE.out.comparison)
+        .join(SELECT_BEST_REFERENCE.out.mask_fa)
 
     // Run ViralMSA
     VIRALMSA(SELECT_BEST_REFERENCE.out.best_ref_fa

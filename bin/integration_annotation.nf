@@ -52,9 +52,13 @@ process INTEGRATION_ANNOTATE {
             --reference \${reference_name}* \\
             --out ${sample_id_i}.viral.txt
         
-        # Strip trailing /ccs read-ID suffixes from the viral hits
+        # Strip the strand suffix mask.py/unmask.py append to each FASTA header
+        # ('<readname>/0' forward, '<readname>/1' reverse). parseSAM keys the
+        # master frame on the bare BAM QNAME, so the suffix has to come off or
+        # the merge below matches nothing. Platform agnostic: PacBio names end
+        # '.../ccs/0', ONT names are a bare UUID + '/0'.
         sed 's/\t/,/g' ${sample_id_i}.viral.txt > ${sample_id_i}.viral.csv
-        sed 's|/ccs/[0-9]*|/ccs|' ${sample_id_i}.viral.csv > ${sample_id_i}.viral_tmp.csv
+        sed -E 's#^([^,]+)/[01],#\\1,#' ${sample_id_i}.viral.csv > ${sample_id_i}.viral_tmp.csv
         sed -i 's/CCS_READ_ID/READ/g' ${sample_id_i}.viral_tmp.csv
 
         # 2. PROPER MERGE

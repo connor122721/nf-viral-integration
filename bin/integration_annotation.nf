@@ -20,7 +20,7 @@ process INTEGRATION_ANNOTATE {
 
     output:
         tuple val(sample_id), path("*annotated.csv"), emit: csv_ann
-        path("*mapping_comparison.txt") 
+        path("*mapping_comparison.txt"), optional: true
         path("logs_intermediates/")
         path("blast_output/")
         path("fastas/")
@@ -76,18 +76,37 @@ process INTEGRATION_ANNOTATE {
             ${repeats}/*bed.gz \\
             ${sample_id_i}.annotated.csv
 
-        # Move over intermediates/log files and PNGs to respective folders
-        cp ${projectDir}/${params.outdir}/01_reference_selection/${sample_id_i}/*_mapping_comparison.txt .
-        mkdir -p logs_intermediates/
-        cp ${projectDir}/${params.outdir}/01_reference_selection/${sample_id_i}/*.pbmarkdup.log ./logs_intermediates/
-        cp ${projectDir}/${params.outdir}/01_reference_selection/${sample_id_i}/*\${ref_name}*.dups.readnames.txt ./logs_intermediates/
-        mv CCS_ReadIDs* logs_intermediates/
-        mv *png logs_intermediates/
-        mv *combined.csv logs_intermediates/
-        mv *viral.txt logs_intermediates/
-        mkdir -p blast_output/
-        mkdir -p fastas/
-        cp ${projectDir}/${params.outdir}/01_reference_selection/${sample_id_i}/*.final.*.fa fastas/
+        # Move over intermediates/log files and PNGs to respective folders.
+        #
+        # params.outdir is already absolute (the default is "\${projectDir}/output"
+        # and --outdir is given as a full path), so it must NOT be prefixed with
+        # projectDir again -- that built a nonexistent doubled path.
+        #
+        # These are housekeeping copies for the report, not analysis results, so
+        # a missing one must not throw away a finished sample. Each is guarded:
+        # an unmatched glob is passed through literally and skipped by [ -e ].
+        ref_sel="${params.outdir}/01_reference_selection/${sample_id_i}"
+        mkdir -p logs_intermediates/ blast_output/ fastas/
+
+        stage_if_present() {
+            op=\$1; dest=\$2; shift 2
+            for f in "\$@"; do
+                if [ -e "\$f" ]; then
+                    "\$op" "\$f" "\$dest"/
+                else
+                    echo "[INTEGRATION_ANNOTATE] skipped (not found): \$f" >&2
+                fi
+            done
+        }
+
+        stage_if_present cp . \${ref_sel}/*_mapping_comparison.txt
+        stage_if_present cp logs_intermediates \${ref_sel}/*.pbmarkdup.log
+        stage_if_present cp logs_intermediates \${ref_sel}/*\${ref_name}*.dups.readnames.txt
+        stage_if_present mv logs_intermediates CCS_ReadIDs*
+        stage_if_present mv logs_intermediates *png
+        stage_if_present mv logs_intermediates *combined.csv
+        stage_if_present mv logs_intermediates *viral.txt
+        stage_if_present cp fastas \${ref_sel}/*.final.*.fa
 
         # Conditionally copy output files
         if ls *_matches.fa 1> /dev/null 2>&1; then

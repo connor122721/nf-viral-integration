@@ -108,6 +108,13 @@ def helpMessage() {
         Set 'barcode' to '*' on a demux=true row to take EVERY barcode lima
         finds in that pool; samples are then named <pool>.<barcode>.
 
+    Sequencing platform:
+        --platform              'pacbio' (HiFi, default) or 'ont' (Oxford Nanopore).
+                                'ont' skips pbmarkdup duplicate marking (PacBio-only)
+                                and maps with the minimap2 'map-ont' preset.
+        --minimap2_preset       Override the minimap2 preset for both mapping passes
+                                [default: map-hifi for pacbio, map-ont for ont]
+
     Post-processing:
         --skip_repeatmasker     Skip RepeatMasker download + overlap [default: false]
 
@@ -208,6 +215,15 @@ def resolveDemuxRow(row) {
     row
 }
 
+// Sequencing platform helpers (--platform pacbio|ont)
+def isONT() {
+    params.platform.toString().toLowerCase() == 'ont'
+}
+
+def mapPreset() {
+    params.minimap2_preset ?: (isONT() ? 'map-ont' : 'map-hifi')
+}
+
 def validateInputs() {
     def errors = []
 
@@ -227,6 +243,10 @@ def validateInputs() {
             errors << "ERROR: --annotation '${annot}' has an unrecognised extension.\n" +
                       "       Accepted: .gtf  .gff  .gff3  .gtf.gz  .gff.gz  .gff3.gz"
         }
+    }
+
+    if (!(params.platform.toString().toLowerCase() in ['pacbio', 'ont'])) {
+        errors << "ERROR: --platform must be 'pacbio' or 'ont' (got '${params.platform}')."
     }
 
     if (params.report_genome && !(params.report_genome.toString().toLowerCase() in ['hg38', 't2t'])) {
@@ -252,6 +272,7 @@ log.info "======================================================================
 log.info "Host genome       : ${params.host_genome}"
 log.info "Viral genomes     : ${params.viral_genomes ?: params.viral_genome}"
 log.info "Host annotation   : ${params.annotation}"
+log.info "Platform          : ${params.platform} (minimap2 -x ${mapPreset()}, pbmarkdup ${isONT() ? 'SKIPPED' : 'enabled'})"
 log.info "Demultiplex (lima): ${params.skip_demux ? 'SKIPPED' : 'enabled (per-row demux flag; BAM + FASTQ)'}"
 log.info "Barcode FASTA     : ${params.default_barcode_fasta ?: 'per-row only'}"
 log.info "Report genome     : ${params.report_genome}"
@@ -307,6 +328,8 @@ process MULTI_REFERENCE_MAPPING {
     script:
         def ref_name = viral_genome.baseName
         def sample_id_i = sample_id.toString().replaceAll(/\.bam$/, '')
+        def preset = mapPreset()
+        def run_markdup = !isONT()
     """
     # Build combined host+viral reference once
     mkdir -p ${projectDir}/tmp
@@ -315,7 +338,7 @@ process MULTI_REFERENCE_MAPPING {
     fi
 
     # Pass 1: select reads that hit the virus genome
-    minimap2 -t ${params.threads} -m 0 -Y -ax map-hifi --score-N=0 --sam-hit-only ${viral_genome} ${reads} > \\
+    minimap2 -t ${params.threads} -m 0 -Y -ax ${preset} --score-N=0 --sam-hit-only ${viral_genome} ${reads} > \\
         ${sample_id_i}_vs_${ref_name}_viralhits.sam
     
     samtools fastq -@ ${params.threads} -F 0x904 ${sample_id_i}_vs_${ref_name}_viralhits.sam | gzip > \\
@@ -340,7 +363,7 @@ process MULTI_REFERENCE_MAPPING {
         ${sample_id_i}_vs_${ref_name}.viralreads.fa
 
     # Pass 2: map selected reads to the combined reference
-    minimap2 -t ${params.threads} -m 0 -Y -ax map-hifi --score-N=0 \\
+    minimap2 -t ${params.threads} -m 0 -Y -ax ${preset} --score-N=0 \\
         ${projectDir}/tmp/${ref_name}_hybridhost.fa ${sample_id_i}_viralhits.fastq.gz | \\
         samtools view -h -F 4 -b | \\
         samtools sort -@ ${params.threads} -o ${sample_id_i}_vs_${ref_name}.sorted.bam
@@ -350,20 +373,27 @@ process MULTI_REFERENCE_MAPPING {
     samtools view ${sample_id_i}_vs_${ref_name}.sorted.bam | cut -f1 | sort -u > \\
         ${sample_id_i}_vs_${ref_name}.allmapped.readnames.txt
 
-    # pbmarkdup input
-    samtools fastq -@ ${params.threads} ${sample_id_i}_vs_${ref_name}.sorted.bam > \\
-        ${sample_id_i}_vs_${ref_name}.fastq
+    if [ "${run_markdup}" = "true" ]; then
+        # pbmarkdup input
+        samtools fastq -@ ${params.threads} ${sample_id_i}_vs_${ref_name}.sorted.bam > \\
+            ${sample_id_i}_vs_${ref_name}.fastq
 
-    # Running PBmarkdup
-    pbmarkdup ${sample_id_i}_vs_${ref_name}.fastq \\
-        ${sample_id_i}_vs_${ref_name}.markdup.fastq \\
-        --dup-file ${sample_id_i}_vs_${ref_name}.dups.fastq \\
-        --log-level INFO > ${sample_id_i}_vs_${ref_name}.pbmarkdup.log
+        # Running PBmarkdup (PacBio HiFi only)
+        pbmarkdup ${sample_id_i}_vs_${ref_name}.fastq \\
+            ${sample_id_i}_vs_${ref_name}.markdup.fastq \\
+            --dup-file ${sample_id_i}_vs_${ref_name}.dups.fastq \\
+            --log-level INFO > ${sample_id_i}_vs_${ref_name}.pbmarkdup.log
 
-    # Get duplicate reads
-    grep "ccs" ${sample_id_i}_vs_${ref_name}.dups.fastq | sed 's/@//g' | cut -f1 -d" " > \\
-        ${sample_id_i}_vs_${ref_name}.dups.readnames.txt
-    sed -i 's|/ccs/[0-9]*|/ccs|' ${sample_id_i}_vs_${ref_name}.dups.readnames.txt
+        # Get duplicate reads
+        grep "ccs" ${sample_id_i}_vs_${ref_name}.dups.fastq | sed 's/@//g' | cut -f1 -d" " > \\
+            ${sample_id_i}_vs_${ref_name}.dups.readnames.txt
+        sed -i 's|/ccs/[0-9]*|/ccs|' ${sample_id_i}_vs_${ref_name}.dups.readnames.txt
+    else
+        # ONT: pbmarkdup is PacBio-only. Write placeholder outputs so the
+        # declared outputs and downstream log copies still exist.
+        echo "pbmarkdup skipped: --platform ${params.platform}" > ${sample_id_i}_vs_${ref_name}.pbmarkdup.log
+        : > ${sample_id_i}_vs_${ref_name}.dups.readnames.txt
+    fi
 
     # Full-flag SAM (supplementaries intact) for flagstat / inspection.
     #    --qname-file ^${sample_id_i}_vs_${ref_name}.dups.readnames.txt

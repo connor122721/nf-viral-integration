@@ -576,6 +576,7 @@ include { REPEATMASKER_DOWNLOAD } from './modules/repeatmasker.nf'
 include { UNMASK_SEQUENCES } from './bin/genomic_processes.nf'
 include { EXTRACT_FLANKS } from './bin/genomic_processes.nf'
 include { INTEGRATION_ANNOTATE } from './bin/integration_annotation.nf'
+include { DIAGNOSTIC_READ_STATS; DIAGNOSTIC_REPORT } from './modules/diagnostics.nf'
 //include { CREATE_HTML_REPORT } from './bin/integration_annotation.nf'
 
 // ========================================================================================
@@ -599,6 +600,8 @@ workflow {
     blast_script_ch = Channel.fromPath("${script_dir}/findHIVSIVGeneRegionsV9.6", checkIfExists: true)
     clone_calling_script_ch = Channel.fromPath("${script_dir}/parseSAM_v3.pl", checkIfExists: true)
     report_script_ch = Channel.fromPath("${script_dir}/3.Create_Sample_HTML.R", checkIfExists: true)
+    readlen_script_ch = Channel.fromPath("${script_dir}/readlen_hist.sh", checkIfExists: true)
+    diagnostics_script_ch = Channel.fromPath("${script_dir}/5.Create_Diagnostics_HTML.R", checkIfExists: true)
     viralmsa_script_ch = Channel.fromPath("${script_dir}/ViralMSA.py", checkIfExists: true)
 
     // ==================================================================================
@@ -796,6 +799,24 @@ workflow {
 
     //CREATE_HTML_REPORT(INTEGRATION_ANNOTATE.out.csv_ann.collect(),
     //                   project_report_script_ch.first())
+
+    // ==================================================================================
+    // FINAL STEP: project-wide diagnostics HTML
+    // ==================================================================================
+    // Read-length histograms per sample: all reads vs the viral-positive ones.
+    // Samples that never reached SELECT_BEST_REFERENCE are dropped by the join,
+    // which is intended -- they have no viral reads to compare against.
+    DIAGNOSTIC_READ_STATS(
+        input_reads_ch.join(SELECT_BEST_REFERENCE.out.unmask_fa),
+        readlen_script_ch.first())
+
+    // ifEmpty([]) keeps the report running when a section has no inputs, so a
+    // failed sample costs you that section rather than the whole report.
+    DIAGNOSTIC_REPORT(
+        INTEGRATION_ANNOTATE.out.csv_ann.map { it[1] }.collect().ifEmpty([]),
+        DIAGNOSTIC_READ_STATS.out.tsv.map { it[1] }.collect().ifEmpty([]),
+        SELECT_BEST_REFERENCE.out.comparison.map { it[1] }.collect().ifEmpty([]),
+        diagnostics_script_ch.first())
 
     // QC output
     MULTIQC(FASTQC.out.zip

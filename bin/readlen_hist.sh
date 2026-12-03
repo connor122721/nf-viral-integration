@@ -48,9 +48,13 @@ gzip -cdf "$file" | awk -v sample="$sample" -v src="$source_label" \
 
     END {
         if (fmt != "fastq") emit(cur)
-        for (b in h) printf "%s\t%s\thist\t%d\t%d\n", sample, src, b, h[b]
-        printf "%s\t%s\tstat\tn_reads\t%d\n",     sample, src, n
-        printf "%s\t%s\tstat\ttotal_bases\t%d\n", sample, src, total
-        printf "%s\t%s\tstat\tmin_len\t%d\n",     sample, src, min
-        printf "%s\t%s\tstat\tmax_len\t%d\n",     sample, src, max
+        # %.0f, not %d: awk stores these as doubles, and some awks (busybox,
+        # older mawk) clamp %d to INT32_MAX, so total_bases for a HiFi run came
+        # out as exactly 2147483647 for every sample. %.0f prints the double
+        # without an int conversion and is exact to 2^53.
+        for (b in h) printf "%s\t%s\thist\t%.0f\t%.0f\n", sample, src, b, h[b]
+        printf "%s\t%s\tstat\tn_reads\t%.0f\n",     sample, src, n
+        printf "%s\t%s\tstat\ttotal_bases\t%.0f\n", sample, src, total
+        printf "%s\t%s\tstat\tmin_len\t%.0f\n",     sample, src, min
+        printf "%s\t%s\tstat\tmax_len\t%.0f\n",     sample, src, max
     }'

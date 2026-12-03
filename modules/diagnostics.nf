@@ -85,6 +85,7 @@ process DIAGNOSTIC_REPORT {
 
     output:
         path "*.html", emit: html
+        path "*_all_samples_annotated.csv", emit: db, optional: true
         path "*.png", optional: true
 
     script:
@@ -96,6 +97,7 @@ process DIAGNOSTIC_REPORT {
         Rscript ${diagnostics_script} \\
             --indir . \\
             --run_name '${run_title.replace("'", "")}' \\
+            --db ${run_slug}_all_samples_annotated.csv \\
             --out ${run_slug}_diagnostics.html
         """
 }

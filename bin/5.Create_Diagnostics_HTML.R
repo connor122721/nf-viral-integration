@@ -25,6 +25,8 @@ opt <- parse_args(OptionParser(option_list = list(
   make_option("--run_name", type = "character", default = "viral_integration_run"),
   make_option("--sample",   type = "character", default = NULL,
               help = "Render a single-sample report with this label"),
+  make_option("--db",       type = "character", default = NULL,
+              help = "Also write every annotated.csv concatenated to this path"),
   make_option("--out",      type = "character", default = "diagnostics_report.html")
 )))
 
@@ -42,6 +44,25 @@ facet_by_sample <- function(scales = "free") {
   if (SAMPLE_MODE || !HAS_GGPLOT) NULL else facet_wrap(~ sample, scales = scales)
 }
 
+# Above this many samples, a grid of small panels is unreadable, so the
+# cross-sample views switch to a form that stays legible as samples grow:
+# a heatmap instead of faceted bars, one box per sample instead of faceted
+# histograms, and two source panels instead of one panel per sample.
+MANY <- 6L
+# Colourbar breaks for a log1p fill: round values spread over the range, so
+# the labels do not pile up at the high end of the bar.
+hm_breaks <- function(v) {
+  v <- v[is.finite(v)]
+  if (!length(v) || max(v) <= 0) return(0)
+  b <- unique(round(expm1(seq(0, log1p(max(v)), length.out = 5))))
+  b[b >= 0]
+}
+n_distinct_samples <- function(x) length(unique(x[!is.na(x)]))
+# Height that grows with the number of rows a plot actually needs.
+grid_height <- function(n, per_row = 3, row_px = 170, floor_px = 340) {
+  max(floor_px, row_px * ceiling(n / per_row))
+}
+
 # ---- small helpers -----------------------------------------------------------
 esc <- function(x) {
   x <- as.character(x); x[is.na(x)] <- ""
@@ -49,7 +70,12 @@ esc <- function(x) {
   x <- gsub("<", "&lt;",  x, fixed = TRUE)
   gsub(">", "&gt;", x, fixed = TRUE)
 }
-fmt_n <- function(x) ifelse(is.na(x), "-", formatC(as.numeric(x), format = "d", big.mark = ","))
+fmt_n <- function(x) {
+  x <- suppressWarnings(as.numeric(x))
+  # format = "d" coerces to int32 and yields NA past 2^31; a HiFi run has
+  # tens of Gbases, so stay in double precision.
+  ifelse(is.na(x), "-", formatC(x, format = "f", digits = 0, big.mark = ","))
+}
 
 # Sample name from a file name, dropping the known suffix.
 sample_of <- function(path, suffix) sub(suffix, "", basename(path))
@@ -112,23 +138,34 @@ cat(sprintf("[diagnostics] %d mapping comparisons, %d annotated CSVs, %d read-le
             length(cmp_files), length(ann_files), length(len_files)))
 
 cmp <- rbindlist(lapply(cmp_files, function(f) {
-  d <- tryCatch(fread(f, fill = TRUE), error = function(e) NULL)
+  d <- tryCatch(fread(f, fill = TRUE, integer64 = "double"), error = function(e) NULL)
   if (is.null(d) || !nrow(d)) return(NULL)
   d[, sample := sample_of(f, "_mapping_comparison\\.txt$")][]
 }), fill = TRUE)
 
 ann <- rbindlist(lapply(ann_files, function(f) {
-  d <- tryCatch(fread(f, fill = TRUE), error = function(e) NULL)
+  d <- tryCatch(fread(f, fill = TRUE, integer64 = "double"), error = function(e) NULL)
   if (is.null(d) || !nrow(d)) return(NULL)
   d[, sample := sample_of(f, "\\.annotated\\.csv$")][]
 }), fill = TRUE)
 
 len <- rbindlist(lapply(len_files, function(f) {
-  d <- tryCatch(fread(f, header = FALSE, sep = "\t",
+  d <- tryCatch(fread(f, header = FALSE, sep = "\t", integer64 = "double",
                       col.names = c("sample", "source", "kind", "key", "value")),
                 error = function(e) NULL)
   d
 }), fill = TRUE)
+
+# total_bases for a HiFi run exceeds int32, so fread would type the column as
+# integer64. Without the bit64 package installed, as.numeric() on integer64
+# reinterprets the raw 8 bytes as a double and yields ~1e-320 garbage, which
+# surfaced as zeroed read counts everywhere. integer64 = "double" above reads
+# such values straight into doubles instead, so no bit64 dependency is added
+# to the R container. This line then only guards a genuinely non-numeric cell.
+# key must stay character: it holds the bin start on hist rows but the stat
+# name ("n_reads", "total_bases", ...) on stat rows, and the hist section
+# converts it to a number locally where that is the right reading.
+if (nrow(len)) len[, value := suppressWarnings(as.numeric(value))]
 
 # ---- 2. per-sample summary ---------------------------------------------------
 read_stats <- data.table()
@@ -205,17 +242,42 @@ genome_html <- safely(function() {
   if (!nrow(cmp)) return('<p class="muted">No *_mapping_comparison.txt files found.</p>')
   d <- cmp[, .(sample, Reference, Mapped_Reads,
                Avg_MAPQ = if ("Avg_MAPQ" %in% names(cmp)) Avg_MAPQ else NA)]
+  # The reference names are long accessions; the panel label is the useful part.
+  d[, ref_short := sub("\\.sorted$", "", Reference)]
+  ns <- n_distinct_samples(d$sample)
   p <- NULL
-  if (HAS_GGPLOT) {
+  if (HAS_GGPLOT && ns > MANY) {
+    # A grid of 13 bar panels is unreadable. One cell per sample x reference
+    # stays legible however many samples there are, and the winning reference
+    # per sample is still obvious as the darkest cell in its column.
+    p <- ggplot(d, aes(x = sample, y = ref_short, fill = Mapped_Reads)) +
+      geom_tile(colour = "white", linewidth = 0.3) +
+      # log1p keeps a 3-read sample visible next to a 1,500-read one. Breaks are
+      # chosen on the raw scale and thinned, because evenly spaced log breaks
+      # collide at the top of the bar.
+      scale_fill_gradient(low = "#eaf3f8", high = "#08519c", trans = "log1p",
+                          breaks = hm_breaks(d$Mapped_Reads),
+                          labels = function(v) formatC(v, format = "f", digits = 0, big.mark = ",")) +
+      labs(x = NULL, y = NULL, fill = "Reads mapped") +
+      theme_bw(base_size = 9) +
+      theme(axis.text.x = element_text(angle = 45, hjust = 1),
+            panel.grid = element_blank(), legend.position = "right")
+  } else if (HAS_GGPLOT) {
     top <- d[order(-Mapped_Reads)][, head(.SD, 10), by = sample]
-    p <- ggplot(top, aes(x = reorder(Reference, Mapped_Reads), y = Mapped_Reads)) +
+    p <- ggplot(top, aes(x = reorder(ref_short, Mapped_Reads), y = Mapped_Reads)) +
       geom_col(fill = "#2c7fb8") + coord_flip() +
       facet_by_sample("free") +
       labs(x = "Viral reference", y = "Reads mapped") +
       theme_bw(base_size = 9)
   }
-  paste0(plot_html(p, "reads_per_genome.png", height = max(320, 150 * ceiling(uniqueN(d$sample) / 3))),
-         tbl(d[order(sample, -Mapped_Reads)], "Reads mapped to each viral reference, per sample."))
+  h <- if (ns > MANY) max(360, 26 * n_distinct_samples(d$ref_short) + 120) else grid_height(ns)
+  paste0(plot_html(p, "reads_per_genome.png", height = h),
+         '<p class="cap">Mapped_Reads counts SAM alignment records, not distinct reads: ',
+         'secondary and supplementary alignments are included, so a chimeric ',
+         'virus-host read contributes several. It is therefore larger than the ',
+         'viral-hit read count in the summary above.</p>',
+         tbl(d[order(sample, -Mapped_Reads)][, .(sample, Reference = ref_short, Mapped_Reads, Avg_MAPQ)],
+             "Reads mapped to each viral reference, per sample."))
 }, "Reads per viral genome")
 
 sites_html <- safely(function() {
@@ -246,16 +308,105 @@ clone_html <- safely(function() {
     return('<p class="muted">No CLONE_ID column in the annotated calls.</p>')
   cl <- ann[!is.na(CLONE_ID) & CLONE_ID != "", .N, by = .(sample, CLONE_ID)][order(-N)]
   if (!nrow(cl)) return('<p class="muted">No clones called.</p>')
+  ns <- n_distinct_samples(cl$sample)
   p <- NULL
-  if (HAS_GGPLOT) {
+  if (HAS_GGPLOT && ns > MANY) {
+    # One box per sample: clone-size spread stays comparable across samples
+    # without shrinking each histogram to a few pixels.
+    p <- ggplot(cl, aes(x = sample, y = N)) +
+      geom_boxplot(outlier.size = 0.6, fill = "#dadaeb", linewidth = 0.35) +
+      geom_jitter(width = 0.18, height = 0, alpha = 0.45, size = 0.8, colour = "#54278f") +
+      labs(x = NULL, y = "Reads supporting a clone") +
+      theme_bw(base_size = 9) +
+      theme(axis.text.x = element_text(angle = 45, hjust = 1))
+  } else if (HAS_GGPLOT) {
     p <- ggplot(cl, aes(x = N)) +
       geom_histogram(binwidth = 1, fill = "#756bb1") +
       facet_by_sample("free_y") +
       labs(x = "Reads supporting a clone", y = "Clones") + theme_bw(base_size = 9)
   }
-  paste0(plot_html(p, "clone_sizes.png", height = max(320, 150 * ceiling(uniqueN(cl$sample) / 3))),
+  n_per_sample <- cl[, .(clones = .N, largest = max(N)), by = sample][order(-clones)]
+  paste0(plot_html(p, "clone_sizes.png", height = if (ns > MANY) 400 else grid_height(ns)),
+         tbl(n_per_sample, "Clones called per sample, and the largest clone size."),
          tbl(head(cl, 40), "Largest clones by supporting reads (top 40)."))
 }, "Clones")
+
+# ---- proviral structure -----------------------------------------------------
+# findHIVSIVGeneRegionsV9.6 writes MATCH_TYPE, the IPDA_* probe calls and
+# EPISOME_FLAG per read; merge_annotated_viral.R folds them into annotated.csv,
+# so no extra input is needed. annotated.csv has one row per read per site, so
+# everything here is deduplicated to one row per read first.
+MATCH_LEVELS <- c("INTACT", "PUTATIVELY INTACT", "INDETERMINATE",
+                  "INTERNAL DELETION", "TRUNCATED", "HEAVILY TRUNCATED")
+MATCH_COLOURS <- c("INTACT"            = "#1a7f37",
+                   "PUTATIVELY INTACT" = "#6cc24a",
+                   "INDETERMINATE"     = "#b8b8b8",
+                   "INTERNAL DELETION" = "#f0a93b",
+                   "TRUNCATED"         = "#e06c3b",
+                   "HEAVILY TRUNCATED" = "#a81f1f")
+
+proviral_html <- safely(function() {
+  if (!nrow(ann) || !("MATCH_TYPE" %in% names(ann)))
+    return('<p class="muted">No MATCH_TYPE column in the annotated calls - the proviral BLAST screen produced nothing to summarise.</p>')
+  key <- intersect(c("sample", "READ"), names(ann))
+  pv <- unique(ann, by = key)
+  pv[, MATCH_TYPE := toupper(trimws(as.character(MATCH_TYPE)))]
+  pv <- pv[!is.na(MATCH_TYPE) & MATCH_TYPE != ""]
+  if (!nrow(pv)) return('<p class="muted">No proviral structure calls.</p>')
+
+  lev <- c(intersect(MATCH_LEVELS, unique(pv$MATCH_TYPE)), setdiff(unique(pv$MATCH_TYPE), MATCH_LEVELS))
+  pv[, MATCH_TYPE := factor(MATCH_TYPE, levels = lev)]
+
+  counts <- pv[, .N, by = .(sample, MATCH_TYPE)]
+  counts[, frac := N / sum(N), by = sample]
+
+  p1 <- p2 <- NULL
+  if (HAS_GGPLOT) {
+    cols <- MATCH_COLOURS[lev]
+    cols[is.na(cols)] <- "#777777"
+    names(cols) <- lev
+    # Proportion, so samples with very different read depth stay comparable;
+    # the absolute counts are in the table below.
+    p1 <- ggplot(counts, aes(x = sample, y = frac, fill = MATCH_TYPE)) +
+      geom_col(width = 0.8) +
+      scale_fill_manual(values = cols, drop = FALSE) +
+      scale_y_continuous(labels = function(v) paste0(round(100 * v), "%")) +
+      labs(x = NULL, y = "Share of viral reads", fill = NULL) +
+      theme_bw(base_size = 9) +
+      theme(axis.text.x = element_text(angle = 45, hjust = 1), legend.position = "right")
+    if (SAMPLE_MODE) p1 <- p1 + theme(axis.text.x = element_blank())
+  }
+
+  # IPDA probe calls: the intactness assay readouts, when present.
+  ipda_cols <- intersect(c("IPDA_PSI", "IPDA_RRE", "IPDA_INTACT",
+                           "IPDA_LTR_GAG", "IPDA_POL", "IPDA_ENV",
+                           "IPDA_V2_INTACT", "EPISOME_FLAG"), names(pv))
+  ipda_tbl <- data.table()
+  if (length(ipda_cols)) {
+    ipda <- melt(pv[, c("sample", ipda_cols), with = FALSE], id.vars = "sample",
+                 variable.name = "probe", value.name = "value")
+    ipda[, pos := suppressWarnings(as.numeric(value))]
+    ipda_tbl <- ipda[!is.na(pos), .(reads = .N, positive = sum(pos > 0),
+                                    pct = round(100 * sum(pos > 0) / .N, 1)),
+                     by = .(sample, probe)]
+    if (HAS_GGPLOT && nrow(ipda_tbl)) {
+      p2 <- ggplot(ipda_tbl, aes(x = probe, y = sample, fill = pct)) +
+        geom_tile(colour = "white", linewidth = 0.3) +
+        scale_fill_gradient(low = "#f7f7f7", high = "#08519c", limits = c(0, 100)) +
+        labs(x = NULL, y = NULL, fill = "% reads positive") +
+        theme_bw(base_size = 9) +
+        theme(axis.text.x = element_text(angle = 45, hjust = 1), panel.grid = element_blank())
+    }
+  }
+
+  wide <- dcast(counts, sample ~ MATCH_TYPE, value.var = "N", fill = 0, drop = FALSE)
+  nsm <- n_distinct_samples(counts$sample)
+  paste0(plot_html(p1, "proviral_types.png", height = if (SAMPLE_MODE) 260 else max(320, 22 * nsm + 150)),
+         tbl(wide, "Reads per proviral structure call (MATCH_TYPE), deduplicated to one row per read."),
+         if (!is.null(p2)) plot_html(p2, "proviral_ipda.png", height = max(300, 22 * nsm + 140)) else "",
+         if (nrow(ipda_tbl)) tbl(ipda_tbl[order(sample, probe)],
+            "IPDA probe calls: reads scored, reads positive, and the percentage positive.") else "")
+}, "Proviral structure")
 
 len_html <- safely(function() {
   if (!nrow(len)) return('<p class="muted">No *.readlen.tsv files found.</p>')
@@ -263,16 +414,30 @@ len_html <- safely(function() {
   if (!nrow(h)) return('<p class="muted">No read-length histogram rows.</p>')
   h[, `:=`(bin = as.numeric(key), count = as.numeric(value))]
   h[, source := ifelse(source == "raw", "All reads", "Viral-hit reads")]
+  ns <- n_distinct_samples(h$sample)
   p <- NULL
   if (HAS_GGPLOT) {
     # Proportion within each sample/source so the two curves are comparable
     # even though viral-hit reads are a small subset.
+    # A source with no reads at all (a sample with no viral hits) would give
+    # frac = NaN and a warning from geom_step; drop those groups instead.
+    h <- h[, if (sum(count) > 0) .SD, by = .(sample, source)]
     h[, frac := count / sum(count), by = .(sample, source)]
-    p <- ggplot(h, aes(x = bin / 1000, y = frac, colour = source)) +
-      geom_step(linewidth = 0.6) +
-      facet_by_sample("free_y") +
-      labs(x = "Read length (kb)", y = "Fraction of reads", colour = NULL) +
-      theme_bw(base_size = 9) + theme(legend.position = "top")
+    if (ns > MANY) {
+      # Two panels, one per source, with every sample overlaid: comparing
+      # samples is the point here, and it does not shrink with sample count.
+      p <- ggplot(h, aes(x = bin / 1000, y = frac, colour = sample)) +
+        geom_step(linewidth = 0.5) +
+        facet_wrap(~ source, ncol = 1, scales = "free_y") +
+        labs(x = "Read length (kb)", y = "Fraction of reads", colour = NULL) +
+        theme_bw(base_size = 9) + theme(legend.position = "right")
+    } else {
+      p <- ggplot(h, aes(x = bin / 1000, y = frac, colour = source)) +
+        geom_step(linewidth = 0.6) +
+        facet_by_sample("free_y") +
+        labs(x = "Read length (kb)", y = "Fraction of reads", colour = NULL) +
+        theme_bw(base_size = 9) + theme(legend.position = "top")
+    }
   }
   stat_tbl <- data.table()
   if (nrow(read_stats)) {
@@ -281,7 +446,7 @@ len_html <- safely(function() {
     for (cl in intersect(c("n_reads", "total_bases", "min_len", "max_len"), names(stat_tbl)))
       stat_tbl[, (cl) := fmt_n(get(cl))]
   }
-  paste0(plot_html(p, "read_lengths.png", height = max(340, 160 * ceiling(uniqueN(h$sample) / 3))),
+  paste0(plot_html(p, "read_lengths.png", height = if (ns > MANY) 560 else grid_height(ns, row_px = 160)),
          tbl(stat_tbl, "Read-length summary. Viral-hit lengths are whole-read lengths, not the viral span."))
 }, "Read lengths")
 
@@ -311,8 +476,31 @@ html <- paste0(
   section("Reads mapped to each viral genome", genome_html),
   section("Integration sites", sites_html),
   section("Clones", clone_html),
+  section("Proviral structure", proviral_html),
   section("Read lengths", len_html),
   "</body></html>")
+
+# ---- 5. combined database ----------------------------------------------------
+# Every sample's annotated.csv in one table, with a leading sample column, so
+# the whole run can be loaded in one read. Written from the same already-staged
+# files the report is built from, and columns are unioned (fill = TRUE) so a
+# sample missing a column does not drop the others.
+if (!is.null(opt$db) && nzchar(opt$db)) {
+  ok <- tryCatch({
+    if (!nrow(ann)) {
+      cat("[diagnostics] no annotated.csv files - combined database not written\n")
+    } else {
+      db <- copy(ann)
+      setcolorder(db, c("sample", setdiff(names(db), "sample")))
+      fwrite(db, opt$db, sep = ",", quote = TRUE, na = "")
+      cat(sprintf("[diagnostics] wrote %s (%d rows, %d cols, %.1f KB)\n",
+                  opt$db, nrow(db), ncol(db), file.info(opt$db)$size / 1024))
+    }
+    TRUE
+  }, error = function(e) {
+    cat(sprintf("[diagnostics] combined database failed: %s\n", conditionMessage(e))); FALSE
+  })
+}
 
 writeLines(html, opt$out, useBytes = TRUE)
 cat(sprintf("[diagnostics] wrote %s (%.1f KB)\n", opt$out, file.info(opt$out)$size / 1024))

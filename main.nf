@@ -582,7 +582,7 @@ include { REPEATMASKER_DOWNLOAD } from './modules/repeatmasker.nf'
 include { UNMASK_SEQUENCES } from './bin/genomic_processes.nf'
 include { EXTRACT_FLANKS } from './bin/genomic_processes.nf'
 include { INTEGRATION_ANNOTATE } from './bin/integration_annotation.nf'
-include { DIAGNOSTIC_READ_STATS; DIAGNOSTIC_REPORT } from './modules/diagnostics.nf'
+include { DIAGNOSTIC_READ_STATS; DIAGNOSTIC_SAMPLE_REPORT; DIAGNOSTIC_REPORT } from './modules/diagnostics.nf'
 //include { CREATE_HTML_REPORT } from './bin/integration_annotation.nf'
 
 // ========================================================================================
@@ -807,14 +807,37 @@ workflow {
     //                   project_report_script_ch.first())
 
     // ==================================================================================
-    // FINAL STEP: project-wide diagnostics HTML
+    // FINAL STEP: per-sample and project-wide diagnostics HTML
     // ==================================================================================
     // Read-length histograms per sample: all reads vs the viral-positive ones.
-    // Samples that never reached SELECT_BEST_REFERENCE are dropped by the join,
-    // which is intended -- they have no viral reads to compare against.
-    DIAGNOSTIC_READ_STATS(
-        input_reads_ch.join(SELECT_BEST_REFERENCE.out.unmask_fa),
-        readlen_script_ch.first())
+    //
+    // Optional inputs are joined with remainder: true so a sample that reached
+    // the pipeline but had no viral reads still gets a report. Nextflow cannot
+    // stage a null path, so each missing file becomes a distinct empty
+    // placeholder from assets/; the filter drops right-only rows the remainder
+    // join can emit. The placeholders match none of the report's globs, so the
+    // report treats them as absent.
+    no_unmask  = file("${projectDir}/assets/NO_FILE", checkIfExists: true)
+    no_cmp     = file("${projectDir}/assets/NO_MAPPING_COMPARISON", checkIfExists: true)
+    no_ann     = file("${projectDir}/assets/NO_ANNOTATED_CSV", checkIfExists: true)
+
+    readstats_input = input_reads_ch
+        .join(SELECT_BEST_REFERENCE.out.unmask_fa, remainder: true)
+        .filter { it[1] != null }
+        .map { id, reads, ufa -> tuple(id, reads, ufa ?: no_unmask) }
+
+    DIAGNOSTIC_READ_STATS(readstats_input, readlen_script_ch.first())
+
+    // One report per sample, published next to that sample's results.
+    sample_report_input = DIAGNOSTIC_READ_STATS.out.tsv
+        .join(SELECT_BEST_REFERENCE.out.comparison, remainder: true)
+        .filter { it[1] != null }
+        .map { id, tsv, cmp -> tuple(id, tsv, cmp ?: no_cmp) }
+        .join(INTEGRATION_ANNOTATE.out.csv_ann, remainder: true)
+        .filter { it[1] != null }
+        .map { id, tsv, cmp, ann -> tuple(id, tsv, cmp, ann ?: no_ann) }
+
+    DIAGNOSTIC_SAMPLE_REPORT(sample_report_input, diagnostics_script_ch.first())
 
     // ifEmpty([]) keeps the report running when a section has no inputs, so a
     // failed sample costs you that section rather than the whole report.

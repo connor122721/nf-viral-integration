@@ -23,11 +23,24 @@ suppressPackageStartupMessages({
 opt <- parse_args(OptionParser(option_list = list(
   make_option("--indir",    type = "character", default = "."),
   make_option("--run_name", type = "character", default = "viral_integration_run"),
+  make_option("--sample",   type = "character", default = NULL,
+              help = "Render a single-sample report with this label"),
   make_option("--out",      type = "character", default = "diagnostics_report.html")
 )))
 
+# Single-sample mode. The per-sample task stages exactly one sample's files,
+# so nothing is filtered here -- this only switches presentation: the title,
+# no cross-sample faceting, and no "Samples" tile.
+SAMPLE_MODE <- !is.null(opt$sample) && nzchar(opt$sample)
+TITLE <- if (SAMPLE_MODE) opt$sample else opt$run_name
+
 HAS_GGPLOT <- requireNamespace("ggplot2", quietly = TRUE)
 if (HAS_GGPLOT) suppressPackageStartupMessages(library(ggplot2))
+
+# One panel per sample in the project report; a single sample needs no strip.
+facet_by_sample <- function(scales = "free") {
+  if (SAMPLE_MODE || !HAS_GGPLOT) NULL else facet_wrap(~ sample, scales = scales)
+}
 
 # ---- small helpers -----------------------------------------------------------
 esc <- function(x) {
@@ -81,8 +94,12 @@ plot_html <- function(p, file, width = 1000, height = 420) {
 section <- function(title, ...) paste0("<h2>", esc(title), "</h2>", paste0(..., collapse = ""))
 
 # Wrap each section so a failure degrades to a note rather than killing the run.
-safely <- function(expr, label) {
-  tryCatch(expr, error = function(e)
+# The section is passed as a function, not a braced expression, so the early
+# `return()` calls used for the "no data" paths are inside a function body.
+# As a bare expression they raise "no function to return from" and a missing
+# input would report that instead of its own note.
+safely <- function(f, label) {
+  tryCatch(f(), error = function(e)
     paste0('<p class="muted">', esc(paste0(label, " could not be built: ", conditionMessage(e))), "</p>"))
 }
 
@@ -119,7 +136,11 @@ if (nrow(len)) {
   read_stats <- dcast(len[kind == "stat"], sample + source ~ key, value.var = "value")
 }
 
-per_sample <- data.table(sample = sort(unique(c(ann$sample, cmp$sample, read_stats$sample))))
+# A sample with no viral hits has no annotated CSV and may have no mapping
+# comparison, so the row is seeded from the label when nothing else names it.
+seeded <- sort(unique(c(ann$sample, cmp$sample, read_stats$sample)))
+if (!length(seeded) && SAMPLE_MODE) seeded <- opt$sample
+per_sample <- data.table(sample = seeded)
 
 if (nrow(read_stats)) {
   raw <- read_stats[source == "raw",  .(sample, raw_reads = n_reads, raw_bases = total_bases)]
@@ -156,17 +177,17 @@ if ("raw_reads" %in% names(per_sample) && "hiv_reads" %in% names(per_sample)) {
 num_cols <- c("raw_reads", "raw_bases", "hiv_reads", "integration_reads",
               "integration_sites", "clones", "best_ref_mapped_reads")
 
-summary_tbl <- safely({
+summary_tbl <- safely(function() {
   d <- copy(per_sample)
   for (cl in intersect(num_cols, names(d))) d[, (cl) := fmt_n(get(cl))]
   tbl(d, "One row per sample. 'hiv_reads' are reads that hit the viral panel; 'clones' counts distinct CLONE_IDs.")
 }, "Per-sample summary")
 
-totals_html <- safely({
+totals_html <- safely(function() {
   n_samples <- nrow(per_sample)
   tile <- function(lab, val) paste0('<div class="tile"><div class="v">', val,
                                     '</div><div class="l">', esc(lab), "</div></div>")
-  vals <- c(tile("Samples", fmt_n(n_samples)))
+  vals <- if (SAMPLE_MODE) character(0) else tile("Samples", fmt_n(n_samples))
   if ("raw_reads" %in% names(per_sample))
     vals <- c(vals, tile("Raw reads", fmt_n(sum(per_sample$raw_reads, na.rm = TRUE))))
   if ("hiv_reads" %in% names(per_sample))
@@ -180,7 +201,7 @@ totals_html <- safely({
   paste0('<div class="tiles">', paste(vals, collapse = ""), "</div>")
 }, "Run totals")
 
-genome_html <- safely({
+genome_html <- safely(function() {
   if (!nrow(cmp)) return('<p class="muted">No *_mapping_comparison.txt files found.</p>')
   d <- cmp[, .(sample, Reference, Mapped_Reads,
                Avg_MAPQ = if ("Avg_MAPQ" %in% names(cmp)) Avg_MAPQ else NA)]
@@ -189,7 +210,7 @@ genome_html <- safely({
     top <- d[order(-Mapped_Reads)][, head(.SD, 10), by = sample]
     p <- ggplot(top, aes(x = reorder(Reference, Mapped_Reads), y = Mapped_Reads)) +
       geom_col(fill = "#2c7fb8") + coord_flip() +
-      facet_wrap(~ sample, scales = "free") +
+      facet_by_sample("free") +
       labs(x = "Viral reference", y = "Reads mapped") +
       theme_bw(base_size = 9)
   }
@@ -197,7 +218,7 @@ genome_html <- safely({
          tbl(d[order(sample, -Mapped_Reads)], "Reads mapped to each viral reference, per sample."))
 }, "Reads per viral genome")
 
-sites_html <- safely({
+sites_html <- safely(function() {
   if (!nrow(ann) || !all(c("chromosome", "integration_pos") %in% names(ann)))
     return('<p class="muted">No annotated integration calls found.</p>')
   s <- unique(ann[grepl("^chr", chromosome) & !is.na(integration_pos),
@@ -220,7 +241,7 @@ sites_html <- safely({
          tbl(per_chr, "Integration sites per chromosome."))
 }, "Integration sites")
 
-clone_html <- safely({
+clone_html <- safely(function() {
   if (!nrow(ann) || !("CLONE_ID" %in% names(ann)))
     return('<p class="muted">No CLONE_ID column in the annotated calls.</p>')
   cl <- ann[!is.na(CLONE_ID) & CLONE_ID != "", .N, by = .(sample, CLONE_ID)][order(-N)]
@@ -229,14 +250,14 @@ clone_html <- safely({
   if (HAS_GGPLOT) {
     p <- ggplot(cl, aes(x = N)) +
       geom_histogram(binwidth = 1, fill = "#756bb1") +
-      facet_wrap(~ sample, scales = "free_y") +
+      facet_by_sample("free_y") +
       labs(x = "Reads supporting a clone", y = "Clones") + theme_bw(base_size = 9)
   }
   paste0(plot_html(p, "clone_sizes.png", height = max(320, 150 * ceiling(uniqueN(cl$sample) / 3))),
          tbl(head(cl, 40), "Largest clones by supporting reads (top 40)."))
 }, "Clones")
 
-len_html <- safely({
+len_html <- safely(function() {
   if (!nrow(len)) return('<p class="muted">No *.readlen.tsv files found.</p>')
   h <- len[kind == "hist"]
   if (!nrow(h)) return('<p class="muted">No read-length histogram rows.</p>')
@@ -249,7 +270,7 @@ len_html <- safely({
     h[, frac := count / sum(count), by = .(sample, source)]
     p <- ggplot(h, aes(x = bin / 1000, y = frac, colour = source)) +
       geom_step(linewidth = 0.6) +
-      facet_wrap(~ sample, scales = "free_y") +
+      facet_by_sample("free_y") +
       labs(x = "Read length (kb)", y = "Fraction of reads", colour = NULL) +
       theme_bw(base_size = 9) + theme(legend.position = "top")
   }
@@ -282,11 +303,11 @@ img{max-width:100%;height:auto;margin:10px 0;border:1px solid #eee;border-radius
 
 html <- paste0(
   "<!doctype html><html><head><meta charset='utf-8'>",
-  "<title>", esc(opt$run_name), " - diagnostics</title><style>", css, "</style></head><body>",
-  "<h1>", esc(opt$run_name), " - pipeline diagnostics</h1>",
+  "<title>", esc(TITLE), " - diagnostics</title><style>", css, "</style></head><body>",
+  "<h1>", esc(TITLE), if (SAMPLE_MODE) " - sample diagnostics" else " - pipeline diagnostics", "</h1>",
   '<p class="sub">Generated ', esc(format(Sys.time(), "%Y-%m-%d %H:%M")), "</p>",
   totals_html,
-  section("Per-sample summary", summary_tbl),
+  section(if (SAMPLE_MODE) "Summary" else "Per-sample summary", summary_tbl),
   section("Reads mapped to each viral genome", genome_html),
   section("Integration sites", sites_html),
   section("Clones", clone_html),

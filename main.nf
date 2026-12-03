@@ -309,9 +309,20 @@ process MULTI_REFERENCE_MAPPING {
         def sample_id_i = sample_id.toString().replaceAll(/\.bam$/, '')
     """
     # Build combined host+viral reference once
+    #mkdir -p ${projectDir}/tmp
+    #if [ ! -f ${projectDir}/tmp/${ref_name}_hybridhost.fa  ]; then
+    #    cat ${viral_genome} ${host_genome} > ${projectDir}/tmp/${ref_name}_hybridhost.fa
+    #fi
+    # gzip -cdf passes plain files through and decompresses gzip/bgzip, so the
+    # host and viral FASTAs may each be compressed or not, in any combination.
+    # Written to a temp file then renamed, so concurrent tasks building the same
+    # reference can never read a half-written file.
     mkdir -p ${projectDir}/tmp
-    if [ ! -f ${projectDir}/tmp/${ref_name}_hybridhost.fa ]; then
-        cat ${viral_genome} ${host_genome} > ${projectDir}/tmp/${ref_name}_hybridhost.fa
+    HYBRID=${projectDir}/tmp/${ref_name}_hybridhost.fa
+    if [ ! -s "\$HYBRID" ]; then
+        TMP=\$(mktemp ${projectDir}/tmp/${ref_name}_hybridhost.XXXXXX)
+        gzip -cdf ${viral_genome} ${host_genome} > "\$TMP"
+        mv -f "\$TMP" "\$HYBRID"
     fi
 
     # Pass 1: select reads that hit the virus genome
@@ -535,7 +546,7 @@ include { REPEATMASKER_DOWNLOAD } from './modules/repeatmasker.nf'
 include { UNMASK_SEQUENCES } from './bin/genomic_processes.nf'
 include { EXTRACT_FLANKS } from './bin/genomic_processes.nf'
 include { INTEGRATION_ANNOTATE } from './bin/integration_annotation.nf'
-include { CREATE_HTML_REPORT } from './bin/integration_annotation.nf'
+//include { CREATE_HTML_REPORT } from './bin/integration_annotation.nf'
 
 // ========================================================================================
 // WORKFLOW

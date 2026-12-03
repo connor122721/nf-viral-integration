@@ -34,7 +34,7 @@ process GFFCONVERT {
 
         elif [[ "\${FNAME}" == *.gff3 ]] || [[ "\${FNAME}" == *.gff ]]; then
             # Uncompressed GFF3/GFF - convert directly
-            cp "\${FNAME}" > host.gff3
+            cp "\${FNAME}" host.gff3
             # gffread "\${FNAME}" -T -F -o host.gtf
 
         else

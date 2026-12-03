@@ -344,7 +344,13 @@ process MULTI_REFERENCE_MAPPING {
     HYBRID=${projectDir}/tmp/${ref_name}_hybridhost.fa
     if [ ! -s "\$HYBRID" ]; then
         TMP=\$(mktemp ${projectDir}/tmp/${ref_name}_hybridhost.XXXXXX)
-        gzip -cdf ${viral_genome} ${host_genome} > "\$TMP"
+        # Only the NON-FINAL file needs a guaranteed trailing newline: without
+        # one its last sequence line and the next file's first header merge into
+        # a single malformed record. `awk 1` normalises that and is a no-op when
+        # the newline is present. It is applied to the small viral FASTA only, so
+        # the multi-GB host stream is still a straight copy.
+        gzip -cdf ${viral_genome} | awk 1 > "\$TMP"
+        gzip -cdf ${host_genome} >> "\$TMP"
         mv -f "\$TMP" "\$HYBRID"
     fi
 

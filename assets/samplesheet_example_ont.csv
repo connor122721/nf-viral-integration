@@ -1,0 +1,4 @@
+sample,patient_id,timepoint,fastq
+barcode17,PT1,T0,/abs/path/ont_run/barcode17.fastq.gz
+barcode18,PT1,T1,/abs/path/ont_run/barcode18.fastq.gz
+barcode19,PT2,T0,/abs/path/ont_run/barcode19.fastq.gz

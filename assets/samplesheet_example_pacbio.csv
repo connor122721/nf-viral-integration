@@ -1,0 +1,5 @@
+sample,patient_id,timepoint,bam,demux,barcode,barcode_fasta
+PT1_T0,PT1,T0,/abs/path/runs/run1.hifi.bam,true,bc1001--bc1001,/abs/path/refs/Sequel_16_barcodes.fasta
+PT1_T1,PT1,T1,/abs/path/runs/run1.hifi.bam,true,bc1002--bc1002,/abs/path/refs/Sequel_16_barcodes.fasta
+PT2_T0,PT2,T0,/abs/path/runs/run1.hifi.bam,true,bc1003--bc1003,/abs/path/refs/Sequel_16_barcodes.fasta
+PT3_T0,PT3,T0,/abs/path/runs/run2.demuxed.bam,false,,
